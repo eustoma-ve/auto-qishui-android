@@ -6,6 +6,7 @@ venv/
 .env
 .DS_Store
 Thumbs.db
+原版iOS脚本(参考)/
 _*.py
 _*.png
 *.log
