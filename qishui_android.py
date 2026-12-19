@@ -487,10 +487,11 @@ class OcrEngine:
 
 # ============================== 业务动作 ==============================
 class QishuiBot:
-    def __init__(self, dev, log, on_event=None):
+    def __init__(self, dev, log, on_event=None, on_frame=None):
         self.dev = dev
         self.log = log
         self.on_event = on_event      # UI 事件回调：on_event(kind, **data)
+        self.on_frame = on_frame      # 实时预览回调：复用已截画面，不额外截图
         self.stop_flag = False
         self.success = 0
         self.rounds = 0
@@ -499,6 +500,13 @@ class QishuiBot:
         if self.on_event:
             try:
                 self.on_event(kind, **data)
+            except Exception:
+                pass
+
+    def _frame(self, img):
+        if self.on_frame:
+            try:
+                self.on_frame(img)
             except Exception:
                 pass
 
@@ -701,6 +709,7 @@ class QishuiBot:
         while time.time() < deadline and not self.stop_flag:
             # 一次截图 + 一次 OCR，多处复用，避免每轮重复截图（单次约 1.1s）
             img = self.dev.screencap()
+            self._frame(img)
             texts = self.dev.scan(img, REGION_CLAIM_TOP)
 
             # 最高优先：已经在直播间 → 点右上角 × 退出（否则永远等不到领取成功）
@@ -804,13 +813,16 @@ class QishuiBot:
             self.log("阶段 2/4：请现在在手机上手动进入第一个激励广告，脚本会自动接管后续所有轮次")
 
         idle = 0
+        run_start = time.time()
         while self.rounds < max_rounds and not self.stop_flag:
             self.rounds += 1
+            round_start = time.time()
             self._emit("round", round=self.rounds, success=self.success, idle=idle)
             self.log("---- 第 %d 轮 ----" % self.rounds)
             claim_hit = self.wait_claim(timeout=45)
             if not claim_hit:
                 idle += 1
+                self._emit("idle", round=self.rounds, idle=idle, limit=idle_limit)
                 self.log("  本轮无广告（连续 %d/%d）" % (idle, idle_limit))
                 if idle >= idle_limit:
                     self.log("连续 %d 轮没领到，判定当日额度用完，结束" % idle_limit)
@@ -821,10 +833,14 @@ class QishuiBot:
             if self.claim(claim_hit=claim_hit):
                 self.success += 1
                 idle = 0
-                self._emit("success", round=self.rounds, success=self.success)
+                elapsed = time.time() - round_start
+                avg = (time.time() - run_start) / self.success
+                self._emit("success", round=self.rounds, success=self.success,
+                           elapsed=elapsed, avg=avg)
                 self.log("  第 %d 轮领取成功，累计 %d 次" % (self.rounds, self.success))
             else:
                 idle += 1
+                self._emit("idle", round=self.rounds, idle=idle, limit=idle_limit)
                 self.log("  第 %d 轮领取失败（连续 %d/%d）" % (self.rounds, idle, idle_limit))
                 if idle >= idle_limit:
                     break
@@ -1204,9 +1220,195 @@ def load_config():
     return {}
 
 
+def run_webui(state, port=8765):
+    """本地网页工作台：Python 后端 + 浏览器前端，替代 tkinter GUI。"""
+    import base64
+    import threading as _threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlparse, parse_qs
+
+    root = os.path.dirname(os.path.abspath(__file__))
+    html_path = os.path.join(root, "webui", "index.html")
+
+    shared = {
+        "rounds": 0, "success": 0, "avg": 0.0, "stage": None,
+        "running": False, "done": False, "state": "就绪",
+        "log": [], "events": [], "frame": None,
+    }
+    holders = {"bot": None, "dev": None, "thread": None, "count": 0}
+
+    def push(line):
+        shared["log"].append(line)
+        if len(shared["log"]) > 4000:
+            shared["log"] = shared["log"][-3000:]
+
+    log = Logger(push)
+
+    def on_event(kind, **data):
+        if kind == "stage":
+            shared["stage"] = {"stage": data.get("stage"), "text": data.get("text", "")}
+        elif kind == "round":
+            shared["rounds"] = data.get("round", 0)
+            shared["done"] = False
+            shared["events"].append({"kind": "round", "round": data.get("round"), "time": time.strftime("%H:%M:%S")})
+        elif kind == "success":
+            shared["success"] = data.get("success", 0)
+            shared["avg"] = data.get("avg", 0.0)
+            shared["events"].append({"kind": "ok", "round": data.get("round"), "time": "%.1fs" % data.get("elapsed", 0)})
+        elif kind == "idle":
+            shared["events"].append({"kind": "idle", "round": data.get("round"), "time": time.strftime("%H:%M:%S")})
+        elif kind == "done":
+            shared["done"] = True
+            shared["running"] = False
+
+    def on_frame(img):
+        try:
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=72)
+            shared["frame"] = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            pass
+
+    def make_bot():
+        dev = state["device"]()
+        holders["dev"] = dev
+        return QishuiBot(dev, log, on_event=on_event, on_frame=on_frame), dev
+
+    def job_run(rounds, auto):
+        try:
+            bot, dev = make_bot()
+            holders["bot"] = bot
+            shared["running"] = True
+            shared["done"] = False
+            shared["state"] = "运行中"
+            bot.run(max_rounds=rounds, auto_entry=auto)
+        except Exception as e:
+            log("运行出错：%s" % e)
+            log(traceback.format_exc(limit=2))
+        finally:
+            try:
+                holders["dev"].close()
+            except Exception:
+                pass
+            holders["bot"] = None
+            holders["dev"] = None
+            shared["running"] = False
+            shared["state"] = "就绪"
+
+    def job_diag():
+        try:
+            dev = state["device"]()
+            holders["dev"] = dev
+            diagnose(dev, log)
+        except Exception as e:
+            log("诊断失败：%s" % e)
+            log(traceback.format_exc(limit=2))
+        finally:
+            try:
+                dev.close()
+            except Exception:
+                pass
+            holders["dev"] = None
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body, ctype="text/html; charset=utf-8"):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path == "/api/state":
+                snap = dict(shared)
+                events = shared["events"][-60:]
+                snap["recent"] = events
+                snap.pop("events", None)
+                body = json.dumps(snap, ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
+                return
+            if path in ("/", "/index.html"):
+                try:
+                    with open(html_path, "rb") as f:
+                        self._send(200, f.read())
+                except Exception as e:
+                    self._send(500, str(e).encode("utf-8"), "text/plain; charset=utf-8")
+                return
+            self._send(404, b"not found", "text/plain; charset=utf-8")
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            if path == "/api/start":
+                if shared["running"]:
+                    self._send(200, b'{"ok":false}', "application/json")
+                    return
+                q = parse_qs(urlparse(self.path).query)
+                rounds = int(q.get("rounds", [CONFIG_MAX["value"]])[0])
+                auto = q.get("auto", ["0"])[0] == "1"
+                shared["log"] = []
+                shared["events"] = []
+                shared["frame"] = None
+                t = _threading.Thread(target=job_run, args=(rounds, auto), daemon=True)
+                holders["thread"] = t
+                t.start()
+                self._send(200, b'{"ok":true}', "application/json")
+                return
+            if path == "/api/diag":
+                if shared["running"]:
+                    self._send(200, b'{"ok":false}', "application/json")
+                    return
+                shared["log"] = []
+                t = _threading.Thread(target=job_diag, daemon=True)
+                t.start()
+                self._send(200, b'{"ok":true}', "application/json")
+                return
+            if path == "/api/stop":
+                if holders["bot"]:
+                    holders["bot"].stop_flag = True
+                    log("已请求停止（当前这一步做完就停）")
+                self._send(200, b'{"ok":true}', "application/json")
+                return
+            self._send(404, b"not found", "text/plain; charset=utf-8")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    url = "http://127.0.0.1:%d/" % port
+    print("=" * 56, flush=True)
+    print("  汽水音乐 · 时长工作台已启动", flush=True)
+    print("  请在浏览器打开：" + url, flush=True)
+    print("  关闭此窗口即可停止服务", flush=True)
+    print("=" * 56, flush=True)
+
+    # 尽量自动打开默认浏览器
+    try:
+        import webbrowser
+        _threading.Thread(target=lambda: webbrowser.open(url), daemon=True).start()
+    except Exception:
+        pass
+
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if holders["bot"]:
+            holders["bot"].stop_flag = True
+        try:
+            holders["dev"].close()
+        except Exception:
+            pass
+        srv.server_close()
+
+
 def main():
     ap = argparse.ArgumentParser(description="汽水音乐安卓版自动领听歌时长")
-    ap.add_argument("--gui", action="store_true", help="图形界面")
+    ap.add_argument("--gui", action="store_true", help="图形界面（旧版 tkinter）")
+    ap.add_argument("--web", action="store_true", help="本地网页工作台（默认）")
+    ap.add_argument("--port", type=int, default=8765, help="网页工作台端口")
     ap.add_argument("--diag", action="store_true", help="设备诊断")
     ap.add_argument("--run", action="store_true", help="命令行直跑")
     ap.add_argument("--selftest", action="store_true", help="无设备自检")
@@ -1245,8 +1447,12 @@ def main():
 
     state = {"device": device, "config": cfg}
 
-    if args.gui or len(sys.argv) == 1:
+    if args.gui:
         run_gui(state)
+        return 0
+
+    if args.web or len(sys.argv) == 1:
+        run_webui(state, port=args.port)
         return 0
 
     dev = device()

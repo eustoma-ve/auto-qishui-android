@@ -2,7 +2,7 @@
 setlocal
 set "PY=D:\QishuiAndroid\venv\Scripts\python.exe"
 if not exist "%PY%" goto nodeps
-"%PY%" "%~dp0qishui_android.py" --gui
+"%PY%" "%~dp0qishui_android.py" --web
 if errorlevel 1 pause
 exit /b 0
 
