@@ -42,11 +42,13 @@ button{font-family:inherit;cursor:pointer}
 .card > h2{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-2);padding:12px 16px;border-bottom:1px solid var(--line);font-weight:600;display:flex;justify-content:space-between;align-items:center}
 
 /* preview */
-.preview{position:relative;background:#1c1b19;aspect-ratio:9/19.5;max-height:430px;overflow:hidden;display:flex;align-items:center;justify-content:center}
-.preview img{width:100%;height:100%;object-fit:contain;display:block}
-.preview .ph{color:#b8b2a8;font-size:12px;letter-spacing:.08em;text-align:center;line-height:1.8;padding:0 14px}
-.preview .badge{position:absolute;left:12px;top:12px;background:rgba(20,19,17,.78);color:#f4f1ea;font-size:10px;letter-spacing:.1em;padding:5px 9px;display:flex;align-items:center;gap:6px}
-.preview .badge .dot{width:6px;height:6px;background:#fbbf24}
+.preview{position:relative;background:#14130f;height:520px;overflow:hidden;display:flex;align-items:center;justify-content:center}
+.preview::before{content:"";position:absolute;inset:0;background-image:linear-gradient(rgba(255,255,255,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.035) 1px,transparent 1px);background-size:20px 20px;pointer-events:none}
+.preview img{position:relative;height:calc(100% - 28px);width:100%;object-fit:contain;display:block}
+.preview .ph{position:relative;color:#a9a298;font-size:12px;letter-spacing:.08em;text-align:center;line-height:1.9;padding:0 20px}
+.preview .badge{position:absolute;left:12px;top:12px;background:#23211d;color:#f4f1ea;font-size:10px;letter-spacing:.12em;padding:5px 9px;display:flex;align-items:center;gap:6px;border:1px solid #3a3731;z-index:2}
+.preview .badge .dot{width:6px;height:6px;background:#fbbf24;box-shadow:0 0 0 3px rgba(251,191,36,.18)}
+.preview .frame{position:absolute;inset:14px;border:1px solid rgba(255,255,255,.06);pointer-events:none;z-index:1}
 
 /* timeline */
 .timeline{padding:6px 0}
@@ -114,6 +116,7 @@ label.chk input{accent-color:var(--accent);width:14px;height:14px}
     <div class="card">
       <h2>手机实时画面</h2>
       <div class="preview" id="preview">
+        <div class="frame"></div>
         <div class="ph">尚无画面<br>开始后自动同步手机屏幕</div>
         <div class="badge" id="prevBadge" style="display:none"><span class="dot"></span>LIVE</div>
       </div>
@@ -157,6 +160,7 @@ const $ = id => document.getElementById(id);
 const logBox = $('log');
 let pollTimer = null;
 let lastCount = 0;
+let lastEventCount = 0;
 
 function fmtTime(ts){ const d=new Date(ts*1000); return d.toTimeString().slice(0,8); }
 
@@ -235,6 +239,9 @@ async function poll(){
     const lines=s.log||[];
     for(let i=lastCount;i<lines.length;i++) appendLog(lines[i]);
     lastCount=lines.length;
+    const ev=s.recent||[];
+    for(let i=lastEventCount;i<ev.length;i++) addRound(ev[i]);
+    lastEventCount=ev.length;
     if(s.frame) updateFrame(s.frame);
   }catch(e){
     $('conn').classList.remove('live'); $('connText').textContent='连接断开 · 重试中';
@@ -249,13 +256,12 @@ async function action(name){
 $('btnRun').onclick=()=>{
   const n=parseInt($('roundsMax').value)||50;
   fetch('/api/start?rounds='+n+'&auto='+($('autoEntry').checked?1:0),{method:'POST'});
-  lastCount=0; logBox.innerHTML=''; $('rounds').innerHTML='<div class="empty">还没有轮次记录</div>';
+  lastCount=0; lastEventCount=0; logBox.innerHTML=''; $('rounds').innerHTML='<div class="empty">还没有轮次记录</div>';
 };
 $('btnDiag').onclick=()=>{ fetch('/api/diag',{method:'POST'}); lastCount=0; logBox.innerHTML=''; };
 $('btnStop').onclick=()=>action('stop');
 $('clearLog').onclick=()=>{logBox.innerHTML='';};
 
-addRound({round:0,kind:'run',time:''}); $('rounds').innerHTML='<div class="empty">还没有轮次记录</div>';
 poll(); pollTimer=setInterval(poll,700);
 </script>
 </body>
